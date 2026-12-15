@@ -18,11 +18,15 @@
 package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
+import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -38,8 +42,12 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.metadata.ServerSchemaCache;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -74,6 +82,112 @@ public class LogScannerITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
     private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
+
+    @Test
+    void testSyncIndexWatermarkRecovery() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "sync_read");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index(
+                                "by_v",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("v"),
+                                IndexVisibility.SYNC,
+                                1)
+                        .build();
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        long tableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                TableDescriptor.builder()
+                                        .schema(schema)
+                                        .distributedBy(1)
+                                        .build()
+                                        .withReplicationFactor(1),
+                                TableAssignment.builder().add(0, BucketAssignment.of(0)).build(),
+                                Collections.singletonMap(
+                                        "by_v",
+                                        TableAssignment.builder()
+                                                .add(0, BucketAssignment.of(1))
+                                                .build()),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
+        long indexId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getIndexRegistrations(path, schema)
+                        .get("by_v")
+                        .getIndexTableId();
+        TableBucket indexBucket = new TableBucket(indexId, 0);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(indexBucket);
+        ReadMode mode = ReadMode.SYNC_INDEX_WATERMARK;
+        try (Table table = conn.getTable(path);
+                LogScanner gated = table.newScan().readMode(mode).createLogScanner();
+                LogScanner checkpointed = table.newScan().readMode(mode).createLogScanner();
+                LogScanner ordinary =
+                        table.newScan().readMode(ReadMode.HIGH_WATERMARK).createLogScanner()) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            FLUSS_CLUSTER_EXTENSION.stopTabletServer(1);
+            try {
+                writer.upsert(row(1, 10)).get();
+                writer.upsert(row(2, 20)).get();
+                FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+                KvSnapshots startup = admin.getLatestKvSnapshots(path, mode).get();
+                assertThat(startup.getSnapshotId(0)).isEmpty();
+                assertThat(startup.getLogOffset(0)).hasValue(0L);
+                gated.subscribe(0, startup.getLogOffset(0).getAsLong());
+                checkpointed.subscribe(0, 1L);
+                ordinary.subscribe(0, 0L);
+                assertThat(pollRecords(ordinary, bucket, 2))
+                        .extracting(ScanRecord::logOffset)
+                        .containsExactly(0L, 1L);
+                assertThat(gated.poll(Duration.ofMillis(200)).isEmpty()).isTrue();
+                assertThat(checkpointed.poll(Duration.ofMillis(200)).isEmpty()).isTrue();
+            } finally {
+                FLUSS_CLUSTER_EXTENSION.startTabletServer(1);
+            }
+            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(indexBucket);
+            assertThat(pollRecords(gated, bucket, 2))
+                    .extracting(ScanRecord::logOffset)
+                    .containsExactly(0L, 1L);
+            assertThat(pollRecords(checkpointed, bucket, 1))
+                    .extracting(ScanRecord::logOffset)
+                    .containsExactly(1L);
+            writer.upsert(row(3, 30)).get();
+            assertThat(pollRecords(gated, bucket, 1))
+                    .extracting(ScanRecord::logOffset)
+                    .containsExactly(2L);
+            FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+            KvSnapshots restored = admin.getLatestKvSnapshots(path, mode).get();
+            assertThat(restored.getSnapshotId(0)).isPresent();
+            assertThat(restored.getLogOffset(0)).hasValue(3L);
+            writer.upsert(row(4, 40)).get();
+            try (LogScanner resumed = table.newScan().readMode(mode).createLogScanner()) {
+                resumed.subscribe(0, restored.getLogOffset(0).getAsLong());
+                assertThat(pollRecords(resumed, bucket, 1))
+                        .extracting(ScanRecord::logOffset)
+                        .containsExactly(3L);
+            }
+        }
+    }
+
+    private static List<ScanRecord> pollRecords(
+            LogScanner scanner, TableBucket bucket, int expectedCount) {
+        List<ScanRecord> records = new ArrayList<>();
+        long deadlineNanos = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (records.size() < expectedCount && System.nanoTime() < deadlineNanos) {
+            records.addAll(scanner.poll(Duration.ofSeconds(1)).records(bucket));
+        }
+        return records;
+    }
 
     @Test
     void testPoll() throws Exception {

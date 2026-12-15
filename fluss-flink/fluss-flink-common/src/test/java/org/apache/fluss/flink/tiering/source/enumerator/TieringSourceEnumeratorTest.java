@@ -181,7 +181,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
 
                     @Override
                     public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath path) {
-                        return getLatestKvSnapshots(path, null);
+                        return getLatestKvSnapshots(path, (String) null);
                     }
 
                     @Override

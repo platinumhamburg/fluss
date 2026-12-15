@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -46,6 +47,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** API for configuring and creating {@link LogScanner} and {@link BatchScanner}. */
 public class TableScan implements Scan {
@@ -64,9 +67,10 @@ public class TableScan implements Scan {
     @Nullable private final Predicate recordBatchFilter;
 
     @Nullable private final VariantFieldProjection variantProjection;
+    private final ReadMode readMode;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null, ReadMode.HIGH_WATERMARK);
     }
 
     private TableScan(
@@ -76,7 +80,8 @@ public class TableScan implements Scan {
             @Nullable int[] projectedColumns,
             @Nullable Integer limit,
             @Nullable Predicate recordBatchFilter,
-            @Nullable VariantFieldProjection variantProjection) {
+            @Nullable VariantFieldProjection variantProjection,
+            ReadMode readMode) {
         this.conn = conn;
         this.tableInfo = tableInfo;
         this.projectedColumns = projectedColumns;
@@ -84,12 +89,20 @@ public class TableScan implements Scan {
         this.schemaGetter = schemaGetter;
         this.recordBatchFilter = recordBatchFilter;
         this.variantProjection = variantProjection;
+        this.readMode = readMode;
     }
 
     @Override
     public Scan project(@Nullable int[] projectedColumns) {
         return new TableScan(
-                conn, tableInfo, schemaGetter, projectedColumns, limit, recordBatchFilter, null);
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                null,
+                readMode);
     }
 
     @Override
@@ -104,7 +117,8 @@ public class TableScan implements Scan {
                     variant.getColumns(),
                     limit,
                     recordBatchFilter,
-                    variant);
+                    variant,
+                    readMode);
         }
         int[] columnIndexes = new int[projectedColumnNames.size()];
         RowType rowType = tableInfo.getRowType();
@@ -144,7 +158,8 @@ public class TableScan implements Scan {
                 variant.getColumns(),
                 limit,
                 recordBatchFilter,
-                variant);
+                variant,
+                readMode);
     }
 
     @Override
@@ -156,7 +171,8 @@ public class TableScan implements Scan {
                 projectedColumns,
                 rowNumber,
                 recordBatchFilter,
-                variantProjection);
+                variantProjection,
+                readMode);
     }
 
     @Override
@@ -168,7 +184,21 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 predicate,
-                variantProjection);
+                variantProjection,
+                readMode);
+    }
+
+    @Override
+    public Scan readMode(ReadMode readMode) {
+        return new TableScan(
+                conn,
+                tableInfo,
+                schemaGetter,
+                projectedColumns,
+                limit,
+                recordBatchFilter,
+                variantProjection,
+                checkNotNull(readMode));
     }
 
     @Override
@@ -198,7 +228,8 @@ public class TableScan implements Scan {
                 projectedColumns,
                 schemaGetter,
                 recordBatchFilter,
-                variantProjection);
+                variantProjection,
+                readMode);
     }
 
     @Override
@@ -210,7 +241,7 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket) {
-        checkNoVariantProjection();
+        checkBatchScan();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -258,7 +289,7 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
-        checkNoVariantProjection();
+        checkBatchScan();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -296,7 +327,7 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner() throws IOException {
-        checkNoVariantProjection();
+        checkBatchScan();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -336,5 +367,13 @@ public class TableScan implements Scan {
         List<BatchScanner> scanners =
                 tableBuckets.stream().map(this::createBatchScanner).collect(Collectors.toList());
         return new CompositeBatchScanner(scanners, limit);
+    }
+
+    private void checkBatchScan() {
+        checkNoVariantProjection();
+        if (readMode != ReadMode.HIGH_WATERMARK) {
+            throw new UnsupportedOperationException(
+                    "BatchScanner doesn't support read mode " + readMode);
+        }
     }
 }

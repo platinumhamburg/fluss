@@ -23,6 +23,7 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import javax.annotation.Nullable;
 
@@ -100,6 +101,9 @@ public interface Scan {
      * @param predicate the predicate to apply for record batch level filtering
      */
     Scan filter(@Nullable Predicate predicate);
+
+    /** Sets log visibility for this scan. Defaults to {@link ReadMode#HIGH_WATERMARK}. */
+    Scan readMode(ReadMode readMode);
 
     /**
      * Creates a {@link LogScanner} to continuously read log data for this scan.
