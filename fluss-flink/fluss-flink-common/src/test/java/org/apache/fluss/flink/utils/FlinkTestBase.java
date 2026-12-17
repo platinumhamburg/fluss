@@ -38,8 +38,10 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
@@ -57,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.ROUND_ROBIN;
 import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignment;
@@ -187,6 +190,35 @@ public class FlinkTestBase extends AbstractTestBase {
             throws Exception {
         admin.createTable(tablePath, tableDescriptor, true).get();
         return admin.getTableInfo(tablePath).get().getTableId();
+    }
+
+    /**
+     * Registers a table with single-bucket secondary indexes directly in metadata until server-side
+     * indexed DDL is enabled.
+     */
+    protected static void createTableWithIndexes(TablePath path, TableDescriptor descriptor)
+            throws Exception {
+        createTableWithIndexes(FLUSS_CLUSTER_EXTENSION, path, descriptor);
+    }
+
+    /** Registers an indexed table in the supplied test cluster. */
+    public static void createTableWithIndexes(
+            FlussClusterExtension cluster, TablePath path, TableDescriptor descriptor)
+            throws Exception {
+        TableAssignment buckets = TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, TableAssignment> indexBuckets =
+                descriptor.getSchema().getIndexes().stream()
+                        .collect(Collectors.toMap(Schema.Index::getIndexName, ignored -> buckets));
+        cluster.getMetadataManager()
+                .createTableWithIndexes(
+                        path,
+                        cluster.getRemoteDataDir(),
+                        descriptor.withReplicationFactor(1),
+                        buckets,
+                        indexBuckets,
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
+        cluster.waitUntilTableReady(path);
     }
 
     /**

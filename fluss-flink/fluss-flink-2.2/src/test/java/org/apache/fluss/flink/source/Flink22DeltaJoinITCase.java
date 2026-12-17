@@ -19,10 +19,15 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.testutils.common.MultiVersionTest;
+import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -151,6 +156,74 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
                                 + " 'connector' = 'fluss'"
                                 + ")",
                         tableName, columns, primaryKey));
+    }
+
+    private String createIndexedSource(String name, TableDescriptor descriptor) throws Exception {
+        String tableName = tableNames.tableName(name);
+        createTableWithIndexes(TablePath.of(DEFAULT_DB, tableName), descriptor);
+        return tableName;
+    }
+
+    private static TableDescriptor indexedOrders(IndexVisibility visibility) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("order_id", DataTypes.INT())
+                        .column("user_id", DataTypes.INT())
+                        .column("region", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .primaryKey("order_id")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Arrays.asList("user_id", "region"),
+                                visibility,
+                                null)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "order_id")
+                        .property("table.merge-engine", "first_row");
+        if (visibility == IndexVisibility.ASYNC) {
+            builder.customProperty("lookup.allow-async-index", "true");
+        }
+        return builder.build();
+    }
+
+    @Test
+    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
+        String orders = createIndexedSource("orders", indexedOrders(IndexVisibility.SYNC));
+        Schema customerSchema =
+                Schema.newBuilder()
+                        .column("c_id", DataTypes.INT())
+                        .column("c_user_id", DataTypes.INT())
+                        .column("c_region", DataTypes.INT())
+                        .column("tier", DataTypes.INT())
+                        .primaryKey("c_id")
+                        .index("by_customer", "c_user_id", "c_region")
+                        .build();
+        String customers =
+                createIndexedSource(
+                        "customers",
+                        TableDescriptor.builder()
+                                .schema(customerSchema)
+                                .distributedBy(1, "c_id")
+                                .property("table.merge-engine", "first_row")
+                                .build());
+        String sink = tableNames.tableName("sink");
+        createSink(sink, "order_id int, c_id int, amount int, tier int", "order_id, c_id");
+        String sql =
+                "INSERT INTO %s SELECT o.order_id, c.c_id, o.amount, c.tier FROM %s o "
+                        + "INNER JOIN %s c ON o.user_id = c.c_user_id AND o.region = c.c_region";
+        assertThat(tEnv.explainSql(String.format(sql, sink, orders, customers)))
+                .contains("DeltaJoin(joinType=[InnerJoin]");
+
+        String asyncOrders =
+                createIndexedSource("async_orders", indexedOrders(IndexVisibility.ASYNC));
+        String asyncSql = String.format(sql, sink, asyncOrders, customers);
+        assertThatThrownBy(() -> tEnv.explainSql(asyncSql))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("doesn't support to do delta join optimization");
     }
 
     @Test
