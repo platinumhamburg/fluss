@@ -49,6 +49,7 @@ import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -137,6 +138,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
     public FlinkSourceSplitReader(
             Configuration flussConf,
             TablePath tablePath,
+            ReadMode readMode,
             RowType sourceOutputType,
             @Nullable int[] projectedFields,
             @Nullable ScanProjection[] variantProjections,
@@ -177,6 +179,9 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
             validateVariantProjection(
                     table.getTableInfo().getRowType(), sourceOutputType, variantProjections);
             scan = scan.projectFields(variantProjections);
+        }
+        if (readMode != ReadMode.HIGH_WATERMARK) {
+            scan = scan.readMode(readMode);
         }
         this.logScanner = scan.filter(logRecordBatchFilter).createLogScanner();
         this.stoppingOffsets = new HashMap<>();

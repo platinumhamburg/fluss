@@ -59,6 +59,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -95,6 +96,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         ObjectIdentifier tableIdentifier = context.getObjectIdentifier();
         String tableName = tableIdentifier.getObjectName();
         if (tableName.contains(LAKE_TABLE_SPLITTER)) {
+            context = sanitizeLakeTableContext(context, tableIdentifier);
             ObjectIdentifier lakeIdentifier =
                     resolveToLakeIdentifier(
                             tableIdentifier,
@@ -189,6 +191,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 bucketKeyIndexes,
                 partitionKeyIndexes,
                 isStreamingMode,
+                tableOptions.get(FlinkConnectorOptions.SCAN_READ_MODE),
                 startupOptions,
                 boundedOptions,
                 tableOptions.get(FlinkConnectorOptions.LOOKUP_ASYNC),
@@ -293,6 +296,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.AUTO_INCREMENT_FIELDS,
                                 FlinkConnectorOptions.BUCKET_KEY,
                                 FlinkConnectorOptions.BUCKET_NUMBER,
+                                FlinkConnectorOptions.SCAN_READ_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP,
                                 FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT,
@@ -391,6 +395,31 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         return TablePath.of(tablePath.getDatabaseName(), tablePath.getObjectName());
     }
 
+    private static Context sanitizeLakeTableContext(
+            Context context, ObjectIdentifier tableIdentifier) {
+        Map<String, String> options = context.getCatalogTable().getOptions();
+        String key = FlinkConnectorOptions.SCAN_READ_MODE.key();
+        if (!options.containsKey(key)) {
+            return context;
+        }
+        if (org.apache.flink.configuration.Configuration.fromMap(options)
+                        .get(FlinkConnectorOptions.SCAN_READ_MODE)
+                == FlinkConnectorOptions.ScanReadMode.SYNC_INDEX_WATERMARK) {
+            throw new ValidationException(
+                    "scan.read-mode='sync-index-watermark' does not support $lake tables: "
+                            + tableIdentifier);
+        }
+        Map<String, String> lakeOptions = new HashMap<>(options);
+        lakeOptions.remove(key);
+        return new FactoryUtil.DefaultDynamicTableContext(
+                tableIdentifier,
+                context.getCatalogTable().copy(lakeOptions),
+                context.getEnrichmentOptions(),
+                context.getConfiguration(),
+                context.getClassLoader(),
+                context.isTemporary());
+    }
+
     private LakeTableFactory mayInitLakeTableFactory() {
         if (lakeTableFactory == null) {
             synchronized (this) {
@@ -469,6 +498,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOutputType,
                 partitionKeyIndexes,
                 isStreamingMode,
+                tableOptions.get(FlinkConnectorOptions.SCAN_READ_MODE),
                 startupOptions,
                 boundedOptions,
                 partitionDiscoveryIntervalMs,
@@ -522,6 +552,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOutputType,
                 isPartitioned,
                 isStreamingMode,
+                tableOptions.get(FlinkConnectorOptions.SCAN_READ_MODE),
                 startupOptions,
                 boundedOptions,
                 partitionDiscoveryIntervalMs,
